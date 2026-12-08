@@ -100,26 +100,53 @@ function eventInfo() {
 }
 
 /* ---- Pairing logic ---- */
-// Only non-empty tiers take part. Each player is paired with someone in the
-// next tier up and the next tier down; the larger group wraps around the
-// smaller one so nobody is left without a game (except the bottom tier,
-// which only has an "up" game).
+// Goal: every player gets up to 2 games: one against a higher tier and one
+// against a lower tier. Pass 1 matches players with the closest tiers first,
+// each player using at most one "up" slot and one "down" slot. Pass 2 gives
+// leftover games (max 2 per player) to whoever still has fewer than 2, closest
+// tiers first, so nobody is stuck with 1 game while others have 3.
 function makePairs(players) {
   const byTier = TIERS.map((_, i) => players.filter(p => p.tier === i));
-  const active = byTier.map((a, i) => i).filter(i => byTier[i].length);
-  const pairs = [];
-  for (let k = 0; k < active.length - 1; k++) {
-    const A = byTier[active[k]], B = byTier[active[k+1]];
-    const n = Math.max(A.length, B.length);
-    for (let i = 0; i < n; i++) pairs.push([A[i % A.length], B[i % B.length]]);
+  const games = {}; players.forEach(p => games[p.id] = 0);
+  const upUsed = {}, downUsed = {}, seen = new Set(), pairs = [];
+  const add = (a, b) => {
+    if (a.tier > b.tier) [a, b] = [b, a];
+    pairs.push([a, b]); games[a.id]++; games[b.id]++;
+    seen.add(a.id + "|" + b.id); seen.add(b.id + "|" + a.id);
+  };
+  // Pass 1: one game up and one game down per player
+  for (let d = 1; d < TIERS.length; d++)
+    for (let t = 0; t + d < TIERS.length; t++)
+      for (const L of byTier[t]) {
+        if (upUsed[L.id]) continue;
+        const U = byTier[t + d].filter(u => !downUsed[u.id])
+          .sort((x, y) => games[x.id] - games[y.id])[0];
+        if (!U) continue;
+        upUsed[L.id] = downUsed[U.id] = true; add(L, U);
+      }
+  // Pass 2: fill remaining games, max 2 per player
+  for (;;) {
+    let best = null;
+    for (let i = 0; i < players.length; i++) for (let j = i + 1; j < players.length; j++) {
+      const a = players[i], b = players[j];
+      if (games[a.id] >= 2 || games[b.id] >= 2 || seen.has(a.id + "|" + b.id)) continue;
+      const diff = Math.abs(a.tier - b.tier);
+      // same-tier games only as a last resort for someone with no game yet
+      if (diff === 0 && games[a.id] > 0 && games[b.id] > 0) continue;
+      const cost = [diff === 0 ? 10 : diff, games[a.id] + games[b.id]];
+      if (!best || cost[0] < best.cost[0] || (cost[0] === best.cost[0] && cost[1] < best.cost[1])) best = { a, b, cost };
+    }
+    if (!best) break;
+    add(best.a, best.b);
   }
-  return { byTier, pairs };
+  pairs.sort((x, y) => x[0].tier - y[0].tier || x[1].tier - y[1].tier);
+  return { byTier, pairs, games };
 }
 
 /* ---- Rendering ---- */
 let players = [];
 function render() {
-  const { byTier, pairs } = makePairs(players);
+  const { byTier, pairs, games } = makePairs(players);
   const shown = byTier.map((a, i) => i).filter(i => byTier[i].length);
   const board = $("board");
   board.querySelectorAll(".col").forEach(c => c.remove());
@@ -130,7 +157,7 @@ function render() {
     col.innerHTML = `<h3>${TIERS[t]}</h3>`;
     byTier[t].forEach(p => {
       const c = document.createElement("div"); c.className = "chip"; c.dataset.id = p.id;
-      c.textContent = p.user; col.appendChild(c);
+      c.innerHTML = esc(p.user) + `<small>${games[p.id]} game${games[p.id] === 1 ? '' : 's'}</small>`; col.appendChild(c);
     });
     board.appendChild(col);
   });
@@ -151,11 +178,16 @@ function drawLines(pairs) {
     const eb = document.querySelector(`.chip[data-id="${CSS.escape(b.id)}"]`);
     if (!ea || !eb) return;
     const ra = ea.getBoundingClientRect(), rb = eb.getBoundingClientRect();
-    const x1 = ra.right - box.left, y1 = ra.top + ra.height/2 - box.top;
-    const x2 = rb.left - box.left,  y2 = rb.top + rb.height/2 - box.top;
-    const mx = (x1 + x2) / 2;
+    let x1 = ra.right - box.left, y1 = ra.top + ra.height/2 - box.top;
+    let x2 = rb.left - box.left,  y2 = rb.top + rb.height/2 - box.top;
     const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    p.setAttribute("d", `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`);
+    if (a.tier === b.tier) {
+      x2 = ra.right - box.left;
+      p.setAttribute("d", `M${x1},${y1} C${x1+22},${y1} ${x2+22},${y2} ${x2},${y2}`);
+    } else {
+      const mx = (x1 + x2) / 2;
+      p.setAttribute("d", `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`);
+    }
     p.setAttribute("fill", "none");
     p.setAttribute("stroke", getComputedStyle(document.documentElement).getPropertyValue("--line"));
     p.setAttribute("stroke-width", "2");
