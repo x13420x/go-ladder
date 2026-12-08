@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Saturday Go Ladder</title>
+<style>
+  :root { --bg:#faf8f3; --card:#fff; --text:#222; --muted:#777; --line:#c9b98a; --accent:#2e6b4f; --border:#e3ddcc; --chip:#f1ecde; --err:#b3261e; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#161513; --card:#201f1c; --text:#eee; --muted:#9a968a; --line:#8d7d4f; --accent:#6fc59a; --border:#35332d; --chip:#2b2924; --err:#f2b8b5; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--text); font:16px/1.4 system-ui,sans-serif; }
+  main { max-width:760px; margin:0 auto; }
+  h1 { font-size:1.4rem; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 16px; font-size:.9rem; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; margin-bottom:16px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  input, select, button { font:inherit; padding:9px 10px; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--text); }
+  input { flex:1 1 150px; }
+  button { cursor:pointer; background:var(--accent); color:#fff; border:none; }
+  button.alt { background:transparent; color:var(--text); border:1px solid var(--border); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  #status { font-weight:600; margin-bottom:8px; }
+  #msg { min-height:1.2em; margin-top:8px; font-size:.9rem; color:var(--muted); }
+  #msg.err { color:var(--err); }
+  #board { position:relative; display:grid; gap:10px; }
+  .col { display:flex; flex-direction:column; gap:8px; }
+  .col h3 { margin:0 0 2px; font-size:.75rem; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .chip { background:var(--chip); border:1px solid var(--border); border-radius:8px; padding:6px 8px; font-size:.85rem; overflow-wrap:anywhere; position:relative; z-index:1; }
+  .chip small { color:var(--muted); display:block; }
+  svg#lines { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:0; }
+  ul { padding-left:18px; margin:6px 0 0; }
+  .muted { color:var(--muted); font-size:.85rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Saturday Go Ladder</h1>
+  <p class="sub">Games every Saturday at 10:00 (Guatemala time). Sign up or withdraw until 10:00. The board resets at 11:00.</p>
+
+  <div class="card">
+    <div id="status">Loading…</div>
+    <div class="row">
+      <input id="user" placeholder="OGS username" autocomplete="off" maxlength="30">
+      <select id="tier">
+        <option value="0">20k–25k</option>
+        <option value="1">DDK (10k–19k)</option>
+        <option value="2">SDK (1k–9k)</option>
+        <option value="3">Dan</option>
+      </select>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button id="join">Sign up</button>
+      <button id="leave" class="alt">Withdraw</button>
+    </div>
+    <div id="msg"></div>
+  </div>
+
+  <div class="card">
+    <strong>Pairings</strong> <span class="muted" id="count"></span>
+    <div id="board" style="margin-top:10px"><svg id="lines"></svg></div>
+    <ul id="list"></ul>
+  </div>
+</main>
+
+<script type="module">
+/* ============ 1. PASTE YOUR FIREBASE CONFIG HERE ============ */
+const firebaseConfig = {
+  apiKey: "AIzaSyBOpnvMiGn3b1MLGlDwcxdO9taZZoMxRa0",
+  authDomain: "go-ladder-f7d5d.firebaseapp.com",
+  projectId: "go-ladder-f7d5d",
+  appId: "1:850766832125:web:93d42c7f99f53c74697994"
+};
+/* ============================================================ */
+
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot, query, where, serverTimestamp }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+const TIERS = ["20k–25k", "DDK", "SDK", "Dan"];
+const GT_OFFSET_H = 6;          // Guatemala = UTC-6, no daylight saving
+const CLOSE_H = 10, RESET_H = 11;
+
+const $ = id => document.getElementById(id);
+const pad = n => String(n).padStart(2, "0");
+
+/* ---- Week / time logic (all in Guatemala time) ---- */
+function gtNow() { return new Date(Date.now() - GT_OFFSET_H * 3600e3); }
+function eventInfo() {
+  const n = gtNow();
+  const day = n.getUTCDay(), hour = n.getUTCHours();
+  let add = (6 - day + 7) % 7;
+  if (add === 0 && hour >= RESET_H) add = 7;
+  const d = new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() + add));
+  const weekId = `${d.getUTCFullYear()}-${pad(d.getUTCMonth()+1)}-${pad(d.getUTCDate())}`;
+  const closeUTC = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), CLOSE_H + GT_OFFSET_H);
+  const open = Date.now() < closeUTC;
+  return { weekId, closeUTC, open };
+}
+
+/* ---- Pairing logic ---- */
+// Only non-empty tiers take part. Each player is paired with someone in the
+// next tier up and the next tier down; the larger group wraps around the
+// smaller one so nobody is left without a game (except the bottom tier,
+// which only has an "up" game).
+function makePairs(players) {
+  const byTier = TIERS.map((_, i) => players.filter(p => p.tier === i));
+  const active = byTier.map((a, i) => i).filter(i => byTier[i].length);
+  const pairs = [];
+  for (let k = 0; k < active.length - 1; k++) {
+    const A = byTier[active[k]], B = byTier[active[k+1]];
+    const n = Math.max(A.length, B.length);
+    for (let i = 0; i < n; i++) pairs.push([A[i % A.length], B[i % B.length]]);
+  }
+  return { byTier, pairs };
+}
+
+/* ---- Rendering ---- */
+let players = [];
+function render() {
+  const { byTier, pairs } = makePairs(players);
+  const shown = byTier.map((a, i) => i).filter(i => byTier[i].length);
+  const board = $("board");
+  board.querySelectorAll(".col").forEach(c => c.remove());
+  board.style.gridTemplateColumns = `repeat(${Math.max(shown.length,1)}, 1fr)`;
+  // top tier on the left, bottom on the right? Keep low → high, left → right.
+  shown.forEach(t => {
+    const col = document.createElement("div"); col.className = "col";
+    col.innerHTML = `<h3>${TIERS[t]}</h3>`;
+    byTier[t].forEach(p => {
+      const c = document.createElement("div"); c.className = "chip"; c.dataset.id = p.id;
+      c.textContent = p.user; col.appendChild(c);
+    });
+    board.appendChild(col);
+  });
+  $("count").textContent = `· ${players.length} signed up · ${pairs.length} games`;
+  $("list").innerHTML = pairs.length
+    ? pairs.map(([a,b]) => `<li>${esc(a.user)} <span class="muted">(${TIERS[a.tier]})</span> vs ${esc(b.user)} <span class="muted">(${TIERS[b.tier]})</span></li>`).join("")
+    : `<li class="muted">No pairings yet. At least two different tiers are needed.</li>`;
+  requestAnimationFrame(() => drawLines(pairs));
+}
+function esc(s) { return s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+
+function drawLines(pairs) {
+  const svg = $("lines"), box = $("board").getBoundingClientRect();
+  svg.setAttribute("viewBox", `0 0 ${box.width} ${box.height}`);
+  svg.innerHTML = "";
+  pairs.forEach(([a, b]) => {
+    const ea = document.querySelector(`.chip[data-id="${CSS.escape(a.id)}"]`);
+    const eb = document.querySelector(`.chip[data-id="${CSS.escape(b.id)}"]`);
+    if (!ea || !eb) return;
+    const ra = ea.getBoundingClientRect(), rb = eb.getBoundingClientRect();
+    const x1 = ra.right - box.left, y1 = ra.top + ra.height/2 - box.top;
+    const x2 = rb.left - box.left,  y2 = rb.top + rb.height/2 - box.top;
+    const mx = (x1 + x2) / 2;
+    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    p.setAttribute("d", `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`);
+    p.setAttribute("fill", "none");
+    p.setAttribute("stroke", getComputedStyle(document.documentElement).getPropertyValue("--line"));
+    p.setAttribute("stroke-width", "2");
+    svg.appendChild(p);
+  });
+}
+window.addEventListener("resize", () => render());
+
+/* ---- Status line ---- */
+function updateStatus() {
+  const e = eventInfo();
+  const n = gtNow(), inProgress = n.getUTCDay() === 6 && n.getUTCHours() >= CLOSE_H && n.getUTCHours() < RESET_H;
+  let text;
+  if (e.open) {
+    const ms = e.closeUTC - Date.now();
+    const d = Math.floor(ms/864e5), h = Math.floor(ms%864e5/36e5), m = Math.floor(ms%36e5/6e4);
+    text = `Next games: Saturday ${e.weekId} at 10:00. Sign-ups close in ${d}d ${h}h ${m}m.`;
+  } else {
+    text = inProgress ? "Games are in progress. Sign-ups are closed. The board resets at 11:00." : "Sign-ups are closed.";
+  }
+  $("status").textContent = text;
+  $("join").disabled = $("leave").disabled = !e.open;
+  return e;
+}
+
+/* ---- Firebase ---- */
+let db, unsub, currentWeek;
+function setMsg(t, err) { $("msg").textContent = t; $("msg").className = err ? "err" : ""; }
+
+function listen() {
+  const e = eventInfo();
+  if (e.weekId === currentWeek) return;
+  currentWeek = e.weekId;
+  if (unsub) unsub();
+  const q = query(collection(db, "signups"), where("week", "==", e.weekId));
+  unsub = onSnapshot(q, snap => {
+    players = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+      .sort((a, b) => (a.ts?.seconds ?? 9e9) - (b.ts?.seconds ?? 9e9));
+    render();
+  }, err => setMsg("Could not load data: " + err.message, true));
+}
+
+function init() {
+  if (firebaseConfig.apiKey === "PASTE_HERE") {
+    $("status").textContent = "Setup needed: paste your Firebase config into the file.";
+    $("join").disabled = $("leave").disabled = true;
+    return;
+  }
+  db = getFirestore(initializeApp(firebaseConfig));
+  $("user").value = localStorage.getItem("goLadderUser") || "";
+  $("tier").value = localStorage.getItem("goLadderTier") || "0";
+  listen(); updateStatus();
+  setInterval(() => { updateStatus(); listen(); }, 30000);
+
+  $("join").onclick = async () => {
+    const user = $("user").value.trim();
+    if (!user) return setMsg("Enter your OGS username.", true);
+    const e = updateStatus();
+    if (!e.open) return setMsg("Sign-ups are closed.", true);
+    try {
+      await setDoc(doc(db, "signups", `${e.weekId}_${user.toLowerCase()}`),
+        { week: e.weekId, user, tier: Number($("tier").value), ts: serverTimestamp() });
+      localStorage.setItem("goLadderUser", user);
+      localStorage.setItem("goLadderTier", $("tier").value);
+      setMsg(`You're signed up, ${user}.`);
+    } catch (err) { setMsg("Error: " + err.message, true); }
+  };
+  $("leave").onclick = async () => {
+    const user = $("user").value.trim();
+    if (!user) return setMsg("Enter the username you signed up with.", true);
+    const e = updateStatus();
+    if (!e.open) return setMsg("Withdrawals closed at 10:00.", true);
+    try {
+      await deleteDoc(doc(db, "signups", `${e.weekId}_${user.toLowerCase()}`));
+      setMsg(`${user} has been withdrawn.`);
+    } catch (err) { setMsg("Error: " + err.message, true); }
+  };
+}
+init();
+</script>
+</body>
+</html>
