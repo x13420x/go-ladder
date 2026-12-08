@@ -24,12 +24,12 @@
   #status { font-weight:600; margin-bottom:8px; }
   #msg { min-height:1.2em; margin-top:8px; font-size:.9rem; color:var(--muted); }
   #msg.err { color:var(--err); }
-  #board { position:relative; display:grid; gap:10px; }
+  #board { position:relative; display:grid; gap:10px; padding-bottom:30px; }
   .col { display:flex; flex-direction:column; gap:8px; }
   .col h3 { margin:0 0 2px; font-size:.75rem; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
   .chip { background:var(--chip); border:1px solid var(--border); border-radius:8px; padding:6px 8px; font-size:.85rem; overflow-wrap:anywhere; position:relative; z-index:1; }
   .chip small { color:var(--muted); display:block; }
-  svg#lines { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:0; }
+  svg#lines { overflow:visible; position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:0; }
   ul { padding-left:18px; margin:6px 0 0; }
   .muted { color:var(--muted); font-size:.85rem; }
 </style>
@@ -100,11 +100,12 @@ function eventInfo() {
 }
 
 /* ---- Pairing logic ---- */
-// Goal: every player gets up to 2 games: one against a higher tier and one
-// against a lower tier. Pass 1 matches players with the closest tiers first,
-// each player using at most one "up" slot and one "down" slot. Pass 2 gives
-// leftover games (max 2 per player) to whoever still has fewer than 2, closest
-// tiers first, so nobody is stuck with 1 game while others have 3.
+// Rules:
+// 1. Closest tiers first: each player gets one game up and one game down.
+// 2. Anyone with fewer than 2 games gets more, closest tiers first.
+// 3. Nobody sits out: a player with no game is given to the opponent from a
+//    higher tier who has the fewest games, and if tied, the stronger one.
+//    So extra players go to the strongest player first, then the next one.
 function makePairs(players) {
   const byTier = TIERS.map((_, i) => players.filter(p => p.tier === i));
   const games = {}; players.forEach(p => games[p.id] = 0);
@@ -124,20 +125,28 @@ function makePairs(players) {
         if (!U) continue;
         upUsed[L.id] = downUsed[U.id] = true; add(L, U);
       }
-  // Pass 2: fill remaining games, max 2 per player
+  // Pass 2: bring everyone up to 2 games, closest tiers first
   for (;;) {
     let best = null;
     for (let i = 0; i < players.length; i++) for (let j = i + 1; j < players.length; j++) {
       const a = players[i], b = players[j];
       if (games[a.id] >= 2 || games[b.id] >= 2 || seen.has(a.id + "|" + b.id)) continue;
       const diff = Math.abs(a.tier - b.tier);
-      // same-tier games only as a last resort for someone with no game yet
-      if (diff === 0 && games[a.id] > 0 && games[b.id] > 0) continue;
-      const cost = [diff === 0 ? 10 : diff, games[a.id] + games[b.id]];
+      if (diff === 0) continue; // same-tier games only as a last resort (pass 3)
+      const cost = [diff, games[a.id] + games[b.id]];
       if (!best || cost[0] < best.cost[0] || (cost[0] === best.cost[0] && cost[1] < best.cost[1])) best = { a, b, cost };
     }
     if (!best) break;
     add(best.a, best.b);
+  }
+  // Pass 3: nobody sits out. Fewest games first, then the stronger player.
+  const idle = players.filter(p => games[p.id] === 0).sort((x, y) => x.tier - y.tier);
+  for (const p of idle) {
+    if (games[p.id] > 0) continue;
+    let cands = players.filter(q => q.tier > p.tier);
+    if (!cands.length) cands = players.filter(q => q.id !== p.id && q.tier === p.tier);
+    cands.sort((x, y) => games[x.id] - games[y.id] || y.tier - x.tier);
+    if (cands[0]) add(p, cands[0]);
   }
   pairs.sort((x, y) => x[0].tier - y[0].tier || x[1].tier - y[1].tier);
   return { byTier, pairs, games };
@@ -173,23 +182,42 @@ function drawLines(pairs) {
   const svg = $("lines"), box = $("board").getBoundingClientRect();
   svg.setAttribute("viewBox", `0 0 ${box.width} ${box.height}`);
   svg.innerHTML = "";
-  pairs.forEach(([a, b]) => {
-    const ea = document.querySelector(`.chip[data-id="${CSS.escape(a.id)}"]`);
-    const eb = document.querySelector(`.chip[data-id="${CSS.escape(b.id)}"]`);
-    if (!ea || !eb) return;
-    const ra = ea.getBoundingClientRect(), rb = eb.getBoundingClientRect();
-    let x1 = ra.right - box.left, y1 = ra.top + ra.height/2 - box.top;
-    let x2 = rb.left - box.left,  y2 = rb.top + rb.height/2 - box.top;
+  const rectOf = id => { const el = document.querySelector(`.chip[data-id="${CSS.escape(id)}"]`); return el && el.getBoundingClientRect(); };
+  // spread line ends along a chip's edge so lines don't pile up on one point
+  const slots = {};
+  const reg = (id, side, i) => (slots[id + "|" + side] = slots[id + "|" + side] || []).push(i);
+  pairs.forEach(([a, b], i) => {
+    reg(a.id, "r", i);
+    reg(b.id, a.tier === b.tier ? "r" : "l", i);
+  });
+  const off = (id, side, i) => { const l = slots[id + "|" + side]; return (l.indexOf(i) - (l.length - 1) / 2) * 7; };
+  const chips = [...document.querySelectorAll(".chip")].map(c => c.getBoundingClientRect());
+  const color = getComputedStyle(document.documentElement).getPropertyValue("--line");
+  pairs.forEach(([a, b], i) => {
+    const ra = rectOf(a.id), rb = rectOf(b.id);
+    if (!ra || !rb) return;
+    const x1 = ra.right - box.left, y1 = ra.top + ra.height / 2 - box.top + off(a.id, "r", i);
     const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    let d;
     if (a.tier === b.tier) {
-      x2 = ra.right - box.left;
-      p.setAttribute("d", `M${x1},${y1} C${x1+22},${y1} ${x2+22},${y2} ${x2},${y2}`);
+      const y2 = rb.top + rb.height / 2 - box.top + off(b.id, "r", i);
+      d = `M${x1},${y1} C${x1 + 22},${y1} ${x1 + 22},${y2} ${x1},${y2}`;
     } else {
-      const mx = (x1 + x2) / 2;
-      p.setAttribute("d", `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`);
+      const x2 = rb.left - box.left, y2 = rb.top + rb.height / 2 - box.top + off(b.id, "l", i);
+      const between = chips.filter(r => r.left >= ra.right - 1 && r.right <= rb.left + 1);
+      if (between.length) {
+        // skip-tier game: go underneath the chips in the columns in between
+        const yb = Math.max(...between.map(r => r.bottom)) - box.top + 34;
+        d = `M${x1},${y1} C${x1 + 40},${yb} ${x2 - 40},${yb} ${x2},${y2}`;
+        p.setAttribute("stroke-dasharray", "5 4");
+      } else {
+        const mx = (x1 + x2) / 2;
+        d = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`;
+      }
     }
+    p.setAttribute("d", d);
     p.setAttribute("fill", "none");
-    p.setAttribute("stroke", getComputedStyle(document.documentElement).getPropertyValue("--line"));
+    p.setAttribute("stroke", color);
     p.setAttribute("stroke-width", "2");
     svg.appendChild(p);
   });
