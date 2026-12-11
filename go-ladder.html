@@ -31,13 +31,15 @@
   .chip small { color:var(--muted); display:block; }
   svg#lines { overflow:visible; position:absolute; inset:0; width:100%; height:100%; pointer-events:none; z-index:0; }
   ul { padding-left:18px; margin:6px 0 0; }
+  a { color:var(--accent); }
   .muted { color:var(--muted); font-size:.85rem; }
 </style>
 </head>
 <body>
 <main>
-  <h1>Saturday Go Ladder</h1>
-  <p class="sub">Games every Saturday at 10:00 (Guatemala time). Sign up or withdraw until 10:00. The board resets at 11:00.</p>
+  <h1 id="title">Go Ladder</h1>
+  <p class="sub" id="sub"></p>
+  <p class="sub"><a id="other" href="#"></a></p>
 
   <div class="card">
     <div id="status">Loading…</div>
@@ -80,7 +82,15 @@ import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot, query, wh
 
 const TIERS = ["20k–25k", "DDK", "SDK", "Dan"];
 const GT_OFFSET_H = 6;          // Guatemala = UTC-6, no daylight saving
-const CLOSE_H = 10, RESET_H = 11;
+/* ============ 2. LADDER SETTINGS (the only thing that differs between pages) ============ */
+const LADDER = {
+  name: "Saturday", day: 6,          // day of week: 0=Sun ... 3=Wed ... 6=Sat
+  closeH: 10, resetH: 11,            // Guatemala time, 24h clock
+  other: { label: "Wednesday 6:00 PM ladder", href: "go-ladder-wed.html" }
+};
+/* ======================================================================================= */
+const EVENT_DAY = LADDER.day, CLOSE_H = LADDER.closeH, RESET_H = LADDER.resetH;
+const fmtH = h => `${((h + 11) % 12) + 1}:00 ${h < 12 ? "AM" : "PM"}`;
 
 const $ = id => document.getElementById(id);
 const pad = n => String(n).padStart(2, "0");
@@ -90,7 +100,7 @@ function gtNow() { return new Date(Date.now() - GT_OFFSET_H * 3600e3); }
 function eventInfo() {
   const n = gtNow();
   const day = n.getUTCDay(), hour = n.getUTCHours();
-  let add = (6 - day + 7) % 7;
+  let add = (EVENT_DAY - day + 7) % 7;
   if (add === 0 && hour >= RESET_H) add = 7;
   const d = new Date(Date.UTC(n.getUTCFullYear(), n.getUTCMonth(), n.getUTCDate() + add));
   const weekId = `${d.getUTCFullYear()}-${pad(d.getUTCMonth()+1)}-${pad(d.getUTCDate())}`;
@@ -227,14 +237,14 @@ window.addEventListener("resize", () => render());
 /* ---- Status line ---- */
 function updateStatus() {
   const e = eventInfo();
-  const n = gtNow(), inProgress = n.getUTCDay() === 6 && n.getUTCHours() >= CLOSE_H && n.getUTCHours() < RESET_H;
+  const n = gtNow(), inProgress = n.getUTCDay() === EVENT_DAY && n.getUTCHours() >= CLOSE_H && n.getUTCHours() < RESET_H;
   let text;
   if (e.open) {
     const ms = e.closeUTC - Date.now();
     const d = Math.floor(ms/864e5), h = Math.floor(ms%864e5/36e5), m = Math.floor(ms%36e5/6e4);
-    text = `Next games: Saturday ${e.weekId} at 10:00. Sign-ups close in ${d}d ${h}h ${m}m.`;
+    text = `Next games: ${LADDER.name} ${e.weekId} at ${fmtH(CLOSE_H)}. Sign-ups close in ${d}d ${h}h ${m}m.`;
   } else {
-    text = inProgress ? "Games are in progress. Sign-ups are closed. The board resets at 11:00." : "Sign-ups are closed.";
+    text = inProgress ? `Games are in progress. Sign-ups are closed. The board resets at ${fmtH(RESET_H)}.` : "Sign-ups are closed.";
   }
   $("status").textContent = text;
   $("join").disabled = $("leave").disabled = !e.open;
@@ -287,13 +297,18 @@ function init() {
     const user = $("user").value.trim();
     if (!user) return setMsg("Enter the username you signed up with.", true);
     const e = updateStatus();
-    if (!e.open) return setMsg("Withdrawals closed at 10:00.", true);
+    if (!e.open) return setMsg(`Withdrawals closed at ${fmtH(CLOSE_H)}.`, true);
     try {
       await deleteDoc(doc(db, "signups", `${e.weekId}_${user.toLowerCase()}`));
       setMsg(`${user} has been withdrawn.`);
     } catch (err) { setMsg("Error: " + err.message, true); }
   };
 }
+document.title = `${LADDER.name} Go Ladder`;
+$("title").textContent = `${LADDER.name} Go Ladder`;
+$("sub").textContent = `Games every ${LADDER.name} at ${fmtH(CLOSE_H)} (Guatemala time). Sign up or withdraw until ${fmtH(CLOSE_H)}. The board resets at ${fmtH(RESET_H)}.`;
+$("other").textContent = `See the ${LADDER.other.label} →`;
+$("other").href = LADDER.other.href;
 init();
 </script>
 </body>
