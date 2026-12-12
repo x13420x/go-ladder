@@ -116,52 +116,43 @@ function eventInfo() {
 
 /* ---- Pairing logic ---- */
 // Rules:
-// 1. Closest tiers first: each player gets one game up and one game down.
-// 2. Anyone with fewer than 2 games gets more, closest tiers first.
-// 3. Nobody sits out: a player with no game is given to the opponent from a
-//    higher tier who has the fewest games, and if tied, the stronger one.
-//    So extra players go to the strongest player first, then the next one.
+// 1. Every player except the top tier gets ONE game against a higher tier
+//    (the next tier up that has someone with a free "down" game). Top-tier
+//    players have no limit, so they take on whoever is left (a Dan can play
+//    all the SDK).
+// 2. Players are handled from the second-highest tier down to the lowest, so
+//    middle tiers get their game from above first, then pick up their own
+//    game from below.
+// 3. If nobody in the next tier is free, the player goes to a higher tier:
+//    whoever has the fewest games, and if tied, the stronger player.
+// 4. A top-tier player left with no game plays the closest lower tier.
 function makePairs(players) {
   const byTier = TIERS.map((_, i) => players.filter(p => p.tier === i));
+  const present = byTier.map((a, i) => i).filter(i => byTier[i].length);
   const games = {}; players.forEach(p => games[p.id] = 0);
-  const upUsed = {}, downUsed = {}, seen = new Set(), pairs = [];
-  const add = (a, b) => {
-    if (a.tier > b.tier) [a, b] = [b, a];
-    pairs.push([a, b]); games[a.id]++; games[b.id]++;
-    seen.add(a.id + "|" + b.id); seen.add(b.id + "|" + a.id);
-  };
-  // Pass 1: one game up and one game down per player
-  for (let d = 1; d < TIERS.length; d++)
-    for (let t = 0; t + d < TIERS.length; t++)
-      for (const L of byTier[t]) {
-        if (upUsed[L.id]) continue;
-        const U = byTier[t + d].filter(u => !downUsed[u.id])
-          .sort((x, y) => games[x.id] - games[y.id])[0];
-        if (!U) continue;
-        upUsed[L.id] = downUsed[U.id] = true; add(L, U);
+  const hasDown = {}, pairs = [];
+  const add = (lo, hi) => { pairs.push([lo, hi]); games[lo.id]++; games[hi.id]++; hasDown[hi.id] = true; };
+  const fewest = list => list.slice().sort((x, y) => games[x.id] - games[y.id])[0];
+
+  const topTier = present[present.length - 1];
+  for (let k = present.length - 2; k >= 0; k--) {
+    const t = present[k], next = present[k + 1];
+    for (const p of byTier[t]) {
+      let pool = next === topTier ? byTier[next] : byTier[next].filter(u => !hasDown[u.id]);
+      let pick = pool.length ? fewest(pool) : null;
+      if (!pick) {
+        const higher = players.filter(q => q.tier > p.tier);
+        pick = higher.slice().sort((x, y) => games[x.id] - games[y.id] || y.tier - x.tier)[0];
       }
-  // Pass 2: bring everyone up to 2 games, closest tiers first
-  for (;;) {
-    let best = null;
-    for (let i = 0; i < players.length; i++) for (let j = i + 1; j < players.length; j++) {
-      const a = players[i], b = players[j];
-      if (games[a.id] >= 2 || games[b.id] >= 2 || seen.has(a.id + "|" + b.id)) continue;
-      const diff = Math.abs(a.tier - b.tier);
-      if (diff === 0) continue; // same-tier games only as a last resort (pass 3)
-      const cost = [diff, games[a.id] + games[b.id]];
-      if (!best || cost[0] < best.cost[0] || (cost[0] === best.cost[0] && cost[1] < best.cost[1])) best = { a, b, cost };
+      if (pick) add(p, pick);
     }
-    if (!best) break;
-    add(best.a, best.b);
   }
-  // Pass 3: nobody sits out. Fewest games first, then the stronger player.
-  const idle = players.filter(p => games[p.id] === 0).sort((x, y) => x.tier - y.tier);
-  for (const p of idle) {
-    if (games[p.id] > 0) continue;
-    let cands = players.filter(q => q.tier > p.tier);
-    if (!cands.length) cands = players.filter(q => q.id !== p.id && q.tier === p.tier);
-    cands.sort((x, y) => games[x.id] - games[y.id] || y.tier - x.tier);
-    if (cands[0]) add(p, cands[0]);
+  // Top-tier players still without a game: play the closest lower tier, else each other
+  for (const r of players.filter(p => p.tier === topTier && games[p.id] === 0)) {
+    const lowerTiers = present.filter(i => i < topTier).reverse();
+    let pool = lowerTiers.length ? byTier[lowerTiers[0]] : players.filter(q => q.id !== r.id);
+    const pick = fewest(pool);
+    if (pick) { pairs.push(pick.tier < r.tier ? [pick, r] : [r, pick]); games[r.id]++; games[pick.id]++; }
   }
   pairs.sort((x, y) => x[0].tier - y[0].tier || x[1].tier - y[1].tier);
   return { byTier, pairs, games };
